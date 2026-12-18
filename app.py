@@ -1,255 +1,223 @@
-# app.py
+"""PneumoScan - educational chest X-ray classifier (Streamlit demo)."""
+import os
 
-import streamlit as st
 import numpy as np
-import cv2
-from PIL import Image
-import matplotlib.cm as cm
-from utils import load_trained_model, preprocess_image, predict_class, generate_gradcam, generate_gradcam_panic_film
-from datetime import datetime
-import openai
+import streamlit as st
+from PIL import Image, ImageOps
 
-def is_valid_xray(image_array):
-    gray = cv2.cvtColor(image_array, cv2.COLOR_RGB2GRAY)
-    mean_intensity = np.mean(gray)
-    std_dev = np.std(gray)
+from utils import (
+    CLASS_NAMES,
+    build_grad_model,
+    compute_gradcam,
+    is_valid_xray,
+    load_trained_model,
+    overlay_heatmap,
+    predict_class,
+    preprocess_image,
+)
 
-    # Keep only minimal intensity filter
-    if mean_intensity < 25 or mean_intensity > 240:
-        return False
+st.set_page_config(page_title="PneumoScan - Chest X-ray Classifier", layout="wide")
 
-    # Loose edge check — only flag if it's very high
-    edges = cv2.Canny(gray, 100, 200)
-    edge_ratio = np.sum(edges > 0) / (gray.shape[0] * gray.shape[1])
-    if edge_ratio > 0.25:  # reject only extremely detailed images
-        return False
+UNCERTAIN_BELOW = 0.60
+CHAT_MODEL_DEFAULT = "meta-llama/Llama-3.3-70B-Instruct-Turbo"  # check it's on Together's list
 
-    return True
+DISPLAY_NAMES = {
+    "lung_cancer": "Mass (possible lung cancer)",
+    "normal": "Normal",
+    "pneumonia": "Pneumonia",
+    "tuberculosis": "Tuberculosis",
+}
+DISEASE_INFO = {
+    "normal": "The model did not detect any of the three target conditions. "
+              "This does not rule out disease. See a doctor if you have symptoms.",
+    "pneumonia": "Pneumonia is an infection that inflames the air sacs in the lungs. "
+                 "A clinician decides on treatment.",
+    "lung_cancer": "In this project this class means a visible mass on the X-ray. "
+                   "A mass is not proof of cancer and needs follow-up imaging or a biopsy.",
+    "tuberculosis": "Tuberculosis is a bacterial infection (Mycobacterium tuberculosis) "
+                    "that needs a confirmed diagnosis and long-term treatment.",
+}
 
-# Face detection-based sanity check
-def has_face(image_np):
-    face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-    gray = cv2.cvtColor(image_np, cv2.COLOR_RGB2GRAY)
-    faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5)
-    return len(faces) > 0
 
-# Load API key for Together.ai
-openai.api_key = st.secrets["TOGETHER_API_KEY"]
-openai.api_base = "https://api.together.xyz/v1"
+# ---------------------------------------------------------------- helpers
+def get_secret(name, default=None):
+    try:
+        value = st.secrets.get(name)
+    except Exception:  # no secrets.toml present
+        value = None
+    return value or os.environ.get(name, default)
 
-# Page setup
-st.set_page_config(page_title="PneumoScan - Lung Disease Classifier", layout="wide")
 
-# Sidebar
-st.sidebar.title("🩺 PneumoScan Controls")
-st.sidebar.markdown("Upload a chest X-ray and view the AI-based prediction.")
-
-# Sidebar uploader
-uploaded_file = st.sidebar.file_uploader("Choose a chest X-ray image", type=["jpg", "jpeg", "png"])
-show_probs = st.sidebar.checkbox("Show class probabilities", value=True)
-show_gradcam = st.sidebar.checkbox("Show Grad-CAM heatmap", value=True)
-chat_enabled = st.sidebar.checkbox("💬 Show PneumoBot", value=True)
-
-# Main Header
-title_col, img_col = st.columns([1, 2])
-with title_col:
-    st.title("PneumoScan")
-    st.markdown("""
-    PneumoScan is an AI-powered tool for detecting:
-    - **Normal**
-    - **Pneumonia**
-    - **Lung Cancer**
-    - **Tuberculosis**
-    """)
-
-# Load model
 @st.cache_resource
 def get_model():
     return load_trained_model()
 
-model = get_model()
 
-# --- MODEL PREDICTION SECTION ---
-if uploaded_file is not None:
-    image_data = Image.open(uploaded_file)
-    image_np = np.array(image_data.resize((224, 224)).convert("RGB"))
+@st.cache_resource
+def get_grad_model():
+    return build_grad_model(get_model())
 
-    if not is_valid_xray(image_np):
-        st.error("🚫 This image doesn't appear to be a valid chest X-ray. Please upload a correct medical image.")
-        st.stop()
 
-    if has_face(image_np):
-        st.error("🚫 Face detected in image. Please upload a valid chest X-ray.")
-        st.stop()
+@st.cache_resource
+def get_client(api_key):
+    from openai import OpenAI
+    return OpenAI(api_key=api_key, base_url="https://api.together.xyz/v1")
 
-    img_array = preprocess_image(uploaded_file)
 
-    # Predict
-    label, confidence, all_probs = predict_class(model, img_array)
-    st.session_state["predicted_label"] = label  # Store for chatbot
+def analyse(pil_image):
+    """Run validation, prediction and Grad-CAM once per uploaded image."""
+    ok, reason = is_valid_xray(pil_image)  # check the original, not a 224px thumbnail
+    if not ok:
+        return {"error": reason}
 
-    with img_col:
-        st.image(image_data, caption="📷 Uploaded Chest X-ray", use_container_width=True)
+    x = preprocess_image(pil_image)
+    label, confidence, probs = predict_class(get_model(), x)
+    heat = compute_gradcam(get_grad_model(), x, int(np.argmax(probs)))
 
-    st.success(f"🎯 **Prediction**: {label.upper()}  |  Confidence: {confidence*100:.2f}%")
-
-    # Disease Info
-    st.markdown("### 🩺 About the Disease")
-    disease_info = {
-        'normal': "**Normal:** No visible signs of lung disease. Consult a doctor if symptoms persist.",
-        'pneumonia': "**Pneumonia:** Inflammation and fluid in the lungs. May require antibiotics or hospitalization.",
-        'lung_cancer': "**Lung Cancer:** Abnormal cell growth. Early detection is critical. Follow up with imaging or biopsy.",
-        'tuberculosis': "**Tuberculosis:** Airborne infection by Mycobacterium tuberculosis. Requires long-term treatment."
+    display = pil_image.copy()
+    display.thumbnail((1024, 1024))
+    return {
+        "label": label,
+        "confidence": confidence,
+        "probs": probs,
+        "heat": heat,
+        "gray": np.asarray(display.convert("L")),
+        "display": display,
     }
-    st.info(disease_info.get(label, "No information available."))
 
-    # Probabilities
-    if show_probs:
-        st.markdown("### 📊 Class Probabilities")
-        for idx, class_name in enumerate(['lung_cancer', 'normal', 'pneumonia', 'tuberculosis']):
-            prob_value = float(all_probs[idx])
-            st.progress(min(1.0, prob_value), text=f"{class_name.capitalize()}: {prob_value*100:.2f}%")
 
-    def make_panic_film(gray_u8, cmap_name='inferno', gamma=1.25, clip_lo=2, clip_hi=98, clahe_clip=1.8, tile=(8,8), sat=0.85):
-        """Tone-map to avoid blown highlights and produce a radiology-friendly film look.
-        gray_u8: uint8 grayscale at original size
-        Returns RGB uint8 film image.
-        """
-        import numpy as np, cv2, matplotlib.cm as cm
-        # Percentile normalization (robust to outliers)
-        lo, hi = np.percentile(gray_u8, [clip_lo, clip_hi])
-        if hi <= lo: hi = lo + 1
-        g = np.clip((gray_u8.astype(np.float32) - lo) / (hi - lo), 0, 1)
-        # CLAHE to balance local contrast
-        clahe = cv2.createCLAHE(clipLimit=clahe_clip, tileGridSize=tile)
-        g8 = (g * 255.0).astype('uint8')
-        g8 = clahe.apply(g8)
-        # Gamma to pull down highlights slightly
-        g = (g8.astype(np.float32) / 255.0) ** gamma
-        # Map to calmer colormap (inferno)
-        film = (cm.get_cmap(cmap_name)(g)[:, :, :3] * 255).astype('uint8')
-        # Mild desaturation for readability
-        hsv = cv2.cvtColor(film, cv2.COLOR_RGB2HSV).astype('float32')
-        hsv[...,1] = np.clip(hsv[...,1] * sat, 0, 255)
-        film = cv2.cvtColor(hsv.astype('uint8'), cv2.COLOR_HSV2RGB)
-        return film
+def label_text(result):
+    text = DISPLAY_NAMES[result["label"]]
+    return f"{text} (confidence {result['confidence'] * 100:.0f}%)"
 
-    # Grad-CAM
-    if show_gradcam:
-        st.markdown("### 🔍 Grad-CAM Heatmap")
-        # Original grayscale at native resolution (no scaling)
-        original_img = Image.open(uploaded_file).convert('L')
-        orig_w, orig_h = original_img.size
-        xray_gray = np.array(original_img)  # HxW uint8
 
-        # Run Grad-CAM on 224x224 input (already computed img_array/all_probs)
-        class_idx = int(np.argmax(all_probs))
-        heatmap_224, circles_224 = generate_gradcam_panic_film(
-            model, img_array, class_idx,
-            last_conv_layer_name="conv5_block16_concat",
-            blur_ksize=11, percentile=90, min_area=180
+def system_prompt(result):
+    return (
+        "You are PneumoBot, an assistant inside PneumoScan, a student chest X-ray "
+        "classification prototype built by M Talha Saleem and Hasnain Ikram. "
+        f"The model's latest output for the uploaded image: {label_text(result)}. "
+        "This output is not a diagnosis. Never diagnose or give treatment instructions; "
+        "explain general information about lung conditions and how the app works, and "
+        "advise the user to see a qualified doctor. Only answer questions about lung "
+        "diseases, symptoms or this app. Keep answers short, clear and professional."
+    )
+
+
+def ask_bot(client, model_name, history, result):
+    messages = [{"role": "system", "content": system_prompt(result)}] + history[-10:]
+    try:
+        resp = client.chat.completions.create(
+            model=model_name, messages=messages, temperature=0.5, max_tokens=500
         )
+        return resp.choices[0].message.content
+    except Exception as e:
+        return f"PneumoBot is unavailable right now ({type(e).__name__}). Please try again later."
 
-        # Create exposure-controlled 'panic film' from the original-resolution X-ray
-        film = make_panic_film(xray_gray, cmap_name='inferno', gamma=1.25, clip_lo=2, clip_hi=98, clahe_clip=1.8, tile=(8,8), sat=0.85)
 
-        # If we have a circle in 224 space, scale it to original size
-        cx, cy, r = circles_224[0]
-        sx, sy = orig_w / 224.0, orig_h / 224.0
-        cx_o, cy_o, r_o = int(cx * sx), int(cy * sy), int(r * (sx + sy) / 2.0)
+# ------------------------------------------------------------------ sidebar
+st.sidebar.title("PneumoScan Controls")
+st.sidebar.markdown("Upload a chest X-ray to see the model's prediction.")
+uploaded_file = st.sidebar.file_uploader("Choose a chest X-ray image", type=["jpg", "jpeg", "png"])
+show_probs = st.sidebar.checkbox("Show class probabilities", value=True)
+show_gradcam = st.sidebar.checkbox("Show Grad-CAM heatmap", value=True)
+alpha = st.sidebar.slider("Heatmap strength", 0.1, 0.8, 0.4, 0.05, disabled=not show_gradcam)
+chat_enabled = st.sidebar.checkbox("Show PneumoBot", value=True)
 
-        # Draw a clean red ring with slight shadow; keep image at original size
-        film_draw = film.copy()
-        # cv2.circle(film_draw, (cx_o, cy_o), max(r_o, 14), (255, 0, 0), 4, lineType=cv2.LINE_AA)  # red ring
-        # cv2.putText(film_draw, "Panic film", (12, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0,0,0), 4, cv2.LINE_AA)
-        # cv2.putText(film_draw, "Panic film", (12, 36), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255,255,0), 2, cv2.LINE_AA)        # Right-align without scaling: use spacer columns
-        spacer, right = st.columns([3, 2])
-        with right:
-            st.image(film_draw, caption=None, use_container_width=False)
+# ------------------------------------------------------------------- header
+st.title("PneumoScan")
+st.warning(
+    "Educational prototype, not a medical device. Predictions are not diagnoses "
+    "and must not be used for clinical decisions."
+)
+st.markdown(
+    "Classifies a chest X-ray into one of four dataset classes: "
+    "**Normal**, **Pneumonia**, **Mass (possible lung cancer)** and **Tuberculosis**."
+)
 
-# --- CHATBOT UI SECTION ---
-if chat_enabled:
-    if "predicted_label" in st.session_state:
-        predicted_label = st.session_state["predicted_label"].upper()
+# --------------------------------------------------- run pipeline on new file
+if uploaded_file is None:
+    st.session_state.pop("file_id", None)
+    st.session_state.pop("result", None)
+    st.session_state.pop("chat_messages", None)
+    st.info("Upload a chest X-ray from the sidebar to begin.")
+else:
+    file_id = f"{uploaded_file.name}-{uploaded_file.size}"
+    if st.session_state.get("file_id") != file_id:
+        st.session_state["file_id"] = file_id
+        st.session_state["chat_messages"] = []
+        with st.spinner("Analysing image..."):
+            pil_image = ImageOps.exif_transpose(Image.open(uploaded_file)).convert("RGB")
+            st.session_state["result"] = analyse(pil_image)
 
-        st.markdown("---")
-        st.markdown("### 🤖 PneumoBot")
-        st.markdown(
-            f"""
-            <div style='padding: 1rem; border-radius: 8px;'>
-                <b>PneumoBot</b> is your AI assistant inside the PneumoScan app. The model predicts: {predicted_label}. 
-                Ask questions about symptoms, treatment, or how the app works.
-            </div>
-            """,
-            unsafe_allow_html=True
+result = st.session_state.get("result")
+
+# ------------------------------------------------------------------ results
+if result and "error" in result:
+    st.error(f"This doesn't look like a valid chest X-ray. {result['error']}")
+elif result:
+    uncertain = result["confidence"] < UNCERTAIN_BELOW
+    name = DISPLAY_NAMES[result["label"]]
+    if uncertain:
+        st.warning(
+            f"Result uncertain. Closest class: **{name}** "
+            f"({result['confidence'] * 100:.1f}% confidence). Treat this with extra caution."
         )
-
-        # Init messages
-        if "chat_messages" not in st.session_state:
-            st.session_state.chat_messages = []
-            system_msg = {
-                "role": "system",
-                "content": f"""
-                You are PneumoBot, an AI assistant inside the PneumoScan app. 
-                PneumoScan is an AI-powered lung disease detection tool developed by M Talha Saleem and Hasnain Ikram using deep learning.
-                The model predicts: {predicted_label}.
-                Only respond to questions about lung diseases, symptoms, treatment, or the PneumoScan app.
-                It is a user-friendly app that allows users to upload their X-Ray scan images and receive a diagnosis within minutes. 
-                Keep answers concise, clear, and professional.
-                """
-            }
-            st.session_state.chat_messages.append(system_msg)
-
-        # Display chat
-        for msg in st.session_state.chat_messages:
-            if msg["role"] != "system":  # Hide system messages from frontend
-                with st.chat_message(msg["role"]):
-                    st.markdown(msg["content"])
-
-
-        # Chat input
-        with st.container():
-            col1, col2 = st.columns([5, 1])
-            with col1:
-                user_input = st.text_input("Ask about the disease or app...", key="chat_input", label_visibility="collapsed")
-            with col2:
-                send = st.button("➤")
-
-            if send and user_input.strip():
-                st.chat_message("user").markdown(user_input)
-                st.session_state.chat_messages.append({"role": "user", "content": user_input})
-
-                with st.chat_message("assistant"):
-                    with st.spinner("PneumoBot is responding..."):
-                        try:
-                            response = openai.ChatCompletion.create(
-                                model="meta-llama/Llama-3-8b-chat-hf",
-                                messages=st.session_state.chat_messages,
-                                temperature=0.6,
-                                max_tokens=500
-                            )
-                            reply = response.choices[0].message["content"]
-                        except Exception as e:
-                            reply = f"⚠️ Error: {str(e)}"
-
-                        st.markdown(reply)
-                        st.session_state.chat_messages.append({"role": "assistant", "content": reply})
     else:
-        st.info("Upload a chest X-ray to activate PneumoBot.")
+        st.success(f"Prediction: **{name}**  |  Confidence: {result['confidence'] * 100:.1f}%")
+    st.info(DISEASE_INFO[result["label"]])
 
-# --- FOOTER ---
+    left, right = st.columns(2)
+    with left:
+        st.image(result["display"], caption="Uploaded chest X-ray")
+    with right:
+        if show_gradcam:
+            st.image(
+                overlay_heatmap(result["gray"], result["heat"], alpha),
+                caption="Grad-CAM: regions that influenced the prediction (not a diagnosis or lesion outline)",
+            )
+
+    if show_probs:
+        st.markdown("### Class probabilities")
+        for idx, class_name in enumerate(CLASS_NAMES):
+            p = float(result["probs"][idx])
+            st.progress(min(1.0, p), text=f"{DISPLAY_NAMES[class_name]}: {p * 100:.2f}%")
+
+# ------------------------------------------------------------------ chatbot
+if chat_enabled and result and "error" not in result:
+    st.markdown("---")
+    st.markdown("### PneumoBot")
+    api_key = get_secret("TOGETHER_API_KEY")
+    if not api_key:
+        st.info("PneumoBot is off because no TOGETHER_API_KEY is configured.")
+    else:
+        st.caption("Ask general questions about lung conditions or the app. PneumoBot cannot diagnose.")
+        client = get_client(api_key)
+        model_name = get_secret("TOGETHER_MODEL", CHAT_MODEL_DEFAULT)
+        history = st.session_state.setdefault("chat_messages", [])
+
+        prompt = st.chat_input("Ask about the condition or the app...")
+        if prompt and prompt.strip():
+            history.append({"role": "user", "content": prompt.strip()})
+            with st.spinner("PneumoBot is responding..."):
+                history.append({"role": "assistant", "content": ask_bot(client, model_name, history, result)})
+
+        for msg in history:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+
+# ------------------------------------------------------------------- footer
 st.markdown("---")
-st.markdown("### 👥 Developed By")
-team_cols = st.columns(2)
-with team_cols[0]:
-    st.markdown("""
-    **M Talha Saleem**  
-    [![LinkedIn](https://img.shields.io/badge/LinkedIn-blue?logo=linkedin)](https://www.linkedin.com/in/m-talha-saleem/)  
-    [![GitHub](https://img.shields.io/badge/GitHub-black?logo=github)](https://github.com/MTalhaSaleem22)
-    """)
-with team_cols[1]:
-    st.markdown("""
-    **Hasnain Ikram**  
-    [![LinkedIn](https://img.shields.io/badge/LinkedIn-blue?logo=linkedin)](https://www.linkedin.com/in/mohammad-hasnian-software/)  
-    [![GitHub](https://img.shields.io/badge/GitHub-black?logo=github)](https://github.com/HasnainMARS)
-    """)
+st.markdown("### Developed by")
+c1, c2 = st.columns(2)
+with c1:
+    st.markdown(
+        "**M Talha Saleem**  \n"
+        "[LinkedIn](https://www.linkedin.com/in/m-talha-saleem/) | "
+        "[GitHub](https://github.com/MTalhaSaleem22)"
+    )
+with c2:
+    st.markdown(
+        "**Hasnain Ikram**  \n"
+        "[LinkedIn](https://www.linkedin.com/in/muhammad-hasnain-software/) | "
+        "[GitHub](https://github.com/HasnainMARS)"
+    )
