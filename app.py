@@ -20,9 +20,13 @@ from utils import (
 st.set_page_config(page_title="PneumoScan - Chest X-ray Classifier", layout="wide")
 
 UNCERTAIN_BELOW = 0.60
-# Chat provider: any OpenAI-compatible API. Defaults to Google Gemini; override with secrets.
-LLM_BASE_URL_DEFAULT = "https://generativelanguage.googleapis.com/v1beta/openai"
-LLM_MODEL_DEFAULT = "gemini-3.8-flash"  # if you get HTTP 404, set LLM_MODEL to a current ID from AI Studio
+# Chat provider. Default: Gemini's native Interactions API (the cURL quickstart in AI Studio).
+# Optional secrets: LLM_MODEL, and LLM_API_STYLE = "openai" to use any OpenAI-style
+# /chat/completions endpoint instead (Groq, OpenRouter, ...) together with LLM_BASE_URL.
+# Only the `requests` package is used; the openai package is not needed.
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+OPENAI_STYLE_BASE_DEFAULT = "https://generativelanguage.googleapis.com/v1beta/openai"
+LLM_MODEL_DEFAULT = "gemini-4-hydrogen"  # model name from your AI Studio quickstart
 KEY_SECRET_NAMES = ("LLM_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "TOGETHER_API_KEY")
 
 DISPLAY_NAMES = {
@@ -109,23 +113,66 @@ def get_api_key():
     return None
 
 
-def ask_bot(api_key, base_url, model_name, history, result):
-    """Call an OpenAI-compatible chat endpoint directly (no openai package needed)."""
+def gemini_text(data):
+    """Pull the reply text out of an Interactions API response."""
+    parts = []
+    for step in data.get("steps", []):
+        if step.get("type") == "model_output":
+            parts += [c.get("text", "") for c in step.get("content", []) if c.get("type") == "text"]
+    if not parts:  # tolerate an older response shape with a top-level "outputs" list
+        parts = [o.get("text", "") for o in data.get("outputs", []) if o.get("type") == "text"]
+    text = "".join(parts).strip()
+    if not text:
+        raise ValueError("empty reply")
+    return text
+
+
+def call_gemini(api_key, model_name, history, result):
+    """Native Gemini Interactions API. Sends one text input (instructions + recent chat)."""
+    transcript = "\n".join(
+        f"{'User' if m['role'] == 'user' else 'PneumoBot'}: {m['content']}" for m in history[-10:]
+    )
+    prompt = (
+        f"{system_prompt(result)}\n\nConversation so far:\n{transcript}\n\n"
+        "Reply as PneumoBot to the last user message."
+    )
+    resp = requests.post(
+        get_secret("LLM_BASE_URL", GEMINI_URL),
+        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+        json={"model": model_name, "input": prompt},
+        timeout=60,
+    )
+    resp.raise_for_status()
+    return gemini_text(resp.json())
+
+
+def call_openai_style(api_key, model_name, history, result):
+    """Any OpenAI-style /chat/completions endpoint (Groq, OpenRouter, Gemini's compat layer...)."""
+    base = get_secret("LLM_BASE_URL", OPENAI_STYLE_BASE_DEFAULT)
     messages = [{"role": "system", "content": system_prompt(result)}] + history[-10:]
+    resp = requests.post(
+        base.rstrip("/") + "/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={"model": model_name, "messages": messages, "temperature": 0.5, "max_tokens": 500},
+        timeout=60,
+    )
+    resp.raise_for_status()
+    return resp.json()["choices"][0]["message"]["content"]
+
+
+def ask_bot(api_key, model_name, history, result):
+    style = str(get_secret("LLM_API_STYLE", "gemini")).lower()
+    call = call_openai_style if style == "openai" else call_gemini
     try:
-        resp = requests.post(
-            base_url.rstrip("/") + "/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}"},
-            json={"model": model_name, "messages": messages, "temperature": 0.5, "max_tokens": 500},
-            timeout=60,
-        )
-        resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"]
+        return call(api_key, model_name, history, result)
     except requests.HTTPError as e:
         code = e.response.status_code
-        hint = {400: "check LLM_MODEL", 401: "check the API key secret", 403: "check the API key secret", 404: "check LLM_MODEL", 429: "rate limit, try again shortly"}.get(code, "")
+        print(f"[PneumoBot] HTTP {code}: {e.response.text[:300]}")  # visible in Manage app > logs
+        hint = {400: "check LLM_MODEL", 401: "check the API key secret", 403: "check the API key secret",
+                404: "check LLM_MODEL", 429: "rate limit, try again shortly"}.get(code, "")
         return f"PneumoBot is unavailable right now (HTTP {code}{': ' + hint if hint else ''})."
     except Exception as e:
+        print(f"[PneumoBot] {type(e).__name__}: {e}")
         return f"PneumoBot is unavailable right now ({type(e).__name__}). Please try again later."
 
 
@@ -206,7 +253,6 @@ if chat_enabled and result and "error" not in result:
         st.info("PneumoBot is off because no API key is configured (add GEMINI_API_KEY to the app secrets).")
     else:
         st.caption("Ask general questions about lung conditions or the app. PneumoBot cannot diagnose.")
-        base_url = get_secret("LLM_BASE_URL", LLM_BASE_URL_DEFAULT)
         model_name = get_secret("LLM_MODEL", LLM_MODEL_DEFAULT)
         history = st.session_state.setdefault("chat_messages", [])
 
@@ -214,7 +260,7 @@ if chat_enabled and result and "error" not in result:
         if prompt and prompt.strip():
             history.append({"role": "user", "content": prompt.strip()})
             with st.spinner("PneumoBot is responding..."):
-                history.append({"role": "assistant", "content": ask_bot(api_key, base_url, model_name, history, result)})
+                history.append({"role": "assistant", "content": ask_bot(api_key, model_name, history, result)})
 
         for msg in history:
             with st.chat_message(msg["role"]):
