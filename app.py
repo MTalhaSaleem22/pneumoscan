@@ -2,6 +2,7 @@
 import os
 
 import numpy as np
+import requests
 import streamlit as st
 from PIL import Image, ImageOps
 
@@ -18,6 +19,7 @@ from utils import (
 
 st.set_page_config(page_title="PneumoScan - Chest X-ray Classifier", layout="wide")
 
+TOGETHER_URL = "https://api.together.xyz/v1/chat/completions"
 UNCERTAIN_BELOW = 0.60
 CHAT_MODEL_DEFAULT = "meta-llama/Llama-3.3-70B-Instruct-Turbo"  # check it's on Together's list
 
@@ -56,12 +58,6 @@ def get_model():
 @st.cache_resource
 def get_grad_model():
     return build_grad_model(get_model())
-
-
-@st.cache_resource
-def get_client(api_key):
-    from openai import OpenAI
-    return OpenAI(api_key=api_key, base_url="https://api.together.xyz/v1")
 
 
 def analyse(pil_image):
@@ -103,13 +99,22 @@ def system_prompt(result):
     )
 
 
-def ask_bot(client, model_name, history, result):
+def ask_bot(api_key, model_name, history, result):
+    """Call Together's OpenAI-compatible chat endpoint directly (no openai package needed)."""
     messages = [{"role": "system", "content": system_prompt(result)}] + history[-10:]
     try:
-        resp = client.chat.completions.create(
-            model=model_name, messages=messages, temperature=0.5, max_tokens=500
+        resp = requests.post(
+            TOGETHER_URL,
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={"model": model_name, "messages": messages, "temperature": 0.5, "max_tokens": 500},
+            timeout=60,
         )
-        return resp.choices[0].message.content
+        resp.raise_for_status()
+        return resp.json()["choices"][0]["message"]["content"]
+    except requests.HTTPError as e:
+        code = e.response.status_code
+        hint = {401: "check TOGETHER_API_KEY", 404: "check the model name", 429: "rate limit, try again shortly"}.get(code, "")
+        return f"PneumoBot is unavailable right now (HTTP {code}{': ' + hint if hint else ''})."
     except Exception as e:
         return f"PneumoBot is unavailable right now ({type(e).__name__}). Please try again later."
 
@@ -191,7 +196,6 @@ if chat_enabled and result and "error" not in result:
         st.info("PneumoBot is off because no TOGETHER_API_KEY is configured.")
     else:
         st.caption("Ask general questions about lung conditions or the app. PneumoBot cannot diagnose.")
-        client = get_client(api_key)
         model_name = get_secret("TOGETHER_MODEL", CHAT_MODEL_DEFAULT)
         history = st.session_state.setdefault("chat_messages", [])
 
@@ -199,7 +203,7 @@ if chat_enabled and result and "error" not in result:
         if prompt and prompt.strip():
             history.append({"role": "user", "content": prompt.strip()})
             with st.spinner("PneumoBot is responding..."):
-                history.append({"role": "assistant", "content": ask_bot(client, model_name, history, result)})
+                history.append({"role": "assistant", "content": ask_bot(api_key, model_name, history, result)})
 
         for msg in history:
             with st.chat_message(msg["role"]):
