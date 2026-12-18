@@ -19,9 +19,11 @@ from utils import (
 
 st.set_page_config(page_title="PneumoScan - Chest X-ray Classifier", layout="wide")
 
-TOGETHER_URL = "https://api.together.xyz/v1/chat/completions"
 UNCERTAIN_BELOW = 0.60
-CHAT_MODEL_DEFAULT = "meta-llama/Llama-3.3-70B-Instruct-Turbo"  # check it's on Together's list
+# Chat provider: any OpenAI-compatible API. Defaults to Google Gemini; override with secrets.
+LLM_BASE_URL_DEFAULT = "https://generativelanguage.googleapis.com/v1beta/openai"
+LLM_MODEL_DEFAULT = "gemini-3.8-flash"  # if you get HTTP 404, set LLM_MODEL to a current ID from AI Studio
+KEY_SECRET_NAMES = ("LLM_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "TOGETHER_API_KEY")
 
 DISPLAY_NAMES = {
     "lung_cancer": "Mass (possible lung cancer)",
@@ -99,12 +101,20 @@ def system_prompt(result):
     )
 
 
-def ask_bot(api_key, model_name, history, result):
-    """Call Together's OpenAI-compatible chat endpoint directly (no openai package needed)."""
+def get_api_key():
+    for name in KEY_SECRET_NAMES:
+        value = get_secret(name)
+        if value:
+            return value
+    return None
+
+
+def ask_bot(api_key, base_url, model_name, history, result):
+    """Call an OpenAI-compatible chat endpoint directly (no openai package needed)."""
     messages = [{"role": "system", "content": system_prompt(result)}] + history[-10:]
     try:
         resp = requests.post(
-            TOGETHER_URL,
+            base_url.rstrip("/") + "/chat/completions",
             headers={"Authorization": f"Bearer {api_key}"},
             json={"model": model_name, "messages": messages, "temperature": 0.5, "max_tokens": 500},
             timeout=60,
@@ -113,7 +123,7 @@ def ask_bot(api_key, model_name, history, result):
         return resp.json()["choices"][0]["message"]["content"]
     except requests.HTTPError as e:
         code = e.response.status_code
-        hint = {401: "check TOGETHER_API_KEY", 404: "check the model name", 429: "rate limit, try again shortly"}.get(code, "")
+        hint = {400: "check LLM_MODEL", 401: "check the API key secret", 403: "check the API key secret", 404: "check LLM_MODEL", 429: "rate limit, try again shortly"}.get(code, "")
         return f"PneumoBot is unavailable right now (HTTP {code}{': ' + hint if hint else ''})."
     except Exception as e:
         return f"PneumoBot is unavailable right now ({type(e).__name__}). Please try again later."
@@ -191,19 +201,20 @@ elif result:
 if chat_enabled and result and "error" not in result:
     st.markdown("---")
     st.markdown("### PneumoBot")
-    api_key = get_secret("TOGETHER_API_KEY")
+    api_key = get_api_key()
     if not api_key:
-        st.info("PneumoBot is off because no TOGETHER_API_KEY is configured.")
+        st.info("PneumoBot is off because no API key is configured (add GEMINI_API_KEY to the app secrets).")
     else:
         st.caption("Ask general questions about lung conditions or the app. PneumoBot cannot diagnose.")
-        model_name = get_secret("TOGETHER_MODEL", CHAT_MODEL_DEFAULT)
+        base_url = get_secret("LLM_BASE_URL", LLM_BASE_URL_DEFAULT)
+        model_name = get_secret("LLM_MODEL", LLM_MODEL_DEFAULT)
         history = st.session_state.setdefault("chat_messages", [])
 
         prompt = st.chat_input("Ask about the condition or the app...")
         if prompt and prompt.strip():
             history.append({"role": "user", "content": prompt.strip()})
             with st.spinner("PneumoBot is responding..."):
-                history.append({"role": "assistant", "content": ask_bot(api_key, model_name, history, result)})
+                history.append({"role": "assistant", "content": ask_bot(api_key, base_url, model_name, history, result)})
 
         for msg in history:
             with st.chat_message(msg["role"]):
