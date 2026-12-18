@@ -1,8 +1,8 @@
+# Replace these ranges with the exact versions you trained/tested with:
+#   pip freeze | findstr /i "streamlit tensorflow numpy opencv pillow requests"
 streamlit>=1.45.1
 tensorflow>=2.19.0
-opencv-python-headless
-pillow
 numpy
-openai==0.28.0
+opencv-python-headless>=4.8
+pillow
 requests
-matplotlib
