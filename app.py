@@ -1,5 +1,6 @@
 """PneumoScan - educational chest X-ray classifier (Streamlit demo)."""
 import os
+import time
 
 import numpy as np
 import requests
@@ -20,6 +21,8 @@ from utils import (
 st.set_page_config(page_title="PneumoScan - Chest X-ray Classifier", layout="wide")
 
 UNCERTAIN_BELOW = 0.60
+RETRY_CODES = {429, 500, 502, 503, 504}  # temporary errors worth retrying
+OFF_TOPIC_REPLY = "I can only help with lung conditions, chest X-rays and how PneumoScan works."
 # Chat provider. Default: Gemini's native Interactions API (the cURL quickstart in AI Studio).
 # Optional secrets: LLM_MODEL, and LLM_API_STYLE = "openai" to use any OpenAI-style
 # /chat/completions endpoint instead (Groq, OpenRouter, ...) together with LLM_BASE_URL.
@@ -100,8 +103,10 @@ def system_prompt(result):
         f"The model's latest output for the uploaded image: {label_text(result)}. "
         "This output is not a diagnosis. Never diagnose or give treatment instructions; "
         "explain general information about lung conditions and how the app works, and "
-        "advise the user to see a qualified doctor. Only answer questions about lung "
-        "diseases, symptoms or this app. Keep answers short, clear and professional."
+        "advise the user to see a qualified doctor. You may greet the user briefly. "
+        "If a question is not about lung or respiratory health, chest X-rays or this app, "
+        f"do not answer it; reply only with: \"{OFF_TOPIC_REPLY}\" "
+        "Keep answers short, clear and professional."
     )
 
 
@@ -161,19 +166,41 @@ def call_openai_style(api_key, model_name, history, result):
 
 
 def ask_bot(api_key, model_name, history, result):
+    """Return (reply, ok). Retries temporary errors (e.g. 503 overload) and can fall back
+    to a second model set in the LLM_FALLBACK_MODEL secret. Failed replies are never stored."""
     style = str(get_secret("LLM_API_STYLE", "gemini")).lower()
     call = call_openai_style if style == "openai" else call_gemini
-    try:
-        return call(api_key, model_name, history, result)
-    except requests.HTTPError as e:
-        code = e.response.status_code
-        print(f"[PneumoBot] HTTP {code}: {e.response.text[:300]}")  # visible in Manage app > logs
-        hint = {400: "check LLM_MODEL", 401: "check the API key secret", 403: "check the API key secret",
-                404: "check LLM_MODEL", 429: "rate limit, try again shortly"}.get(code, "")
-        return f"PneumoBot is unavailable right now (HTTP {code}{': ' + hint if hint else ''})."
-    except Exception as e:
-        print(f"[PneumoBot] {type(e).__name__}: {e}")
-        return f"PneumoBot is unavailable right now ({type(e).__name__}). Please try again later."
+
+    models = [model_name]
+    fallback = get_secret("LLM_FALLBACK_MODEL")
+    if fallback and fallback != model_name:
+        models.append(fallback)
+
+    error = "PneumoBot is unavailable right now. Please try again later."
+    for model in models:
+        for attempt in range(3):
+            if attempt:
+                time.sleep(1.5 * attempt)  # 1.5 s, then 3 s
+            try:
+                return call(api_key, model, history, result), True
+            except requests.HTTPError as e:
+                code = e.response.status_code
+                print(f"[PneumoBot] {model} HTTP {code}: {e.response.text[:300]}")  # Manage app > Logs
+                if code in RETRY_CODES:
+                    error = f"PneumoBot is busy right now (HTTP {code}). Please try again in a few seconds."
+                    continue  # temporary: retry
+                hint = {400: "check LLM_MODEL", 401: "check the API key secret",
+                        403: "check the API key secret", 404: "check LLM_MODEL"}.get(code, "")
+                error = f"PneumoBot is unavailable (HTTP {code}{': ' + hint if hint else ''})."
+                break  # permanent for this model: go to the fallback model, if any
+            except (requests.ConnectionError, requests.Timeout) as e:
+                print(f"[PneumoBot] {model} {type(e).__name__}")
+                error = "PneumoBot could not reach the AI service. Please try again in a few seconds."
+            except Exception as e:
+                print(f"[PneumoBot] {model} {type(e).__name__}: {e}")
+                error = f"PneumoBot is unavailable ({type(e).__name__}). Please try again later."
+                break
+    return error, False
 
 
 # ------------------------------------------------------------------ sidebar
@@ -256,15 +283,23 @@ if chat_enabled and result and "error" not in result:
         model_name = get_secret("LLM_MODEL", LLM_MODEL_DEFAULT)
         history = st.session_state.setdefault("chat_messages", [])
 
+        failure = None
         prompt = st.chat_input("Ask about the condition or the app...")
         if prompt and prompt.strip():
             history.append({"role": "user", "content": prompt.strip()})
             with st.spinner("PneumoBot is responding..."):
-                history.append({"role": "assistant", "content": ask_bot(api_key, model_name, history, result)})
+                reply, ok = ask_bot(api_key, model_name, history, result)
+            if ok:
+                history.append({"role": "assistant", "content": reply})
+            else:
+                history.pop()  # drop the unanswered question so it isn't sent again next time
+                failure = reply
 
         for msg in history:
             with st.chat_message(msg["role"]):
                 st.markdown(msg["content"])
+        if failure:
+            st.warning(failure + " Your question was not saved, so please send it again.")
 
 # ------------------------------------------------------------------- footer
 st.markdown("---")
