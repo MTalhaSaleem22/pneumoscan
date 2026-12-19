@@ -8,13 +8,10 @@ It combines a DenseNet121 transfer-learning model with a Streamlit web app, Grad
 
 **Live demo:** [pneumoscan-thelungdiseasedetectionapp.streamlit.app](https://pneumoscan-thelungdiseasedetectionapp.streamlit.app/)
 
-<!-- Add screenshots when ready:
-![App screenshot](screenshots/app.png)
--->
-
 ## Contents
 
 - [Features](#features)
+- [Screenshots](#screenshots)
 - [Model Classes](#model-classes)
 - [Dataset](#dataset)
 - [Model and Training](#model-and-training)
@@ -37,6 +34,38 @@ It combines a DenseNet121 transfer-learning model with a Streamlit web app, Grad
 - **Upload validation** that rejects obvious non-X-rays: colour images, photos containing faces, nearly black or white images, document-like images and images that are too small.
 - **PneumoBot**, a chatbot that answers general questions about lung conditions and the app. It is instructed not to diagnose and to decline off-topic questions. If the AI service is busy, it retries and switches to backup models automatically.
 - **Built-in safety messaging:** a permanent disclaimer, and wording that treats the mass class as a finding, not a confirmed cancer.
+
+## Screenshots
+
+
+<p align="center">
+  <img src="screenshots/app.png" alt="PneumoScan home screen" width="900">
+</p>
+
+
+### Prediction and class probabilities
+
+Upload a chest X-ray and get the predicted class, the model's confidence and the probability for every class. Low-confidence results are flagged as uncertain instead of being presented as a firm answer.
+
+<p align="center">
+  <img src="screenshots/class_probabilities.png" alt="Prediction with class probabilities" width="900">
+</p>
+
+### Grad-CAM explainability
+
+A heatmap is overlaid on the X-ray to show which regions influenced the prediction, so the result is not a black box. It is an interpretability aid, not a lesion outline.
+
+<p align="center">
+  <img src="screenshots/grad_cam.png" alt="Grad-CAM heatmap overlay" width="900">
+</p>
+
+### PneumoBot assistant
+
+Ask follow-up questions about the predicted condition or the app. PneumoBot gives general information only, does not diagnose and points users to a doctor.
+
+<p align="center">
+  <img src="screenshots/pneumobot_ai_chat_assistant.png" alt="PneumoBot chat assistant" width="900">
+</p>
 
 ## Model Classes
 
@@ -158,13 +187,12 @@ PneumoScan/
 ├── .gitignore
 ├── README.md
 ├── LICENSE
-└── screenshots/
-    ├── app.png
-    ├── class_probabilities.png
-    ├── grad_cam.png
-    ├── pneumobot_ai_chat_assistant.png
+├── screenshots/                        # Images used in this README
+│   ├── app.png
+│   ├── class_probabilities.png
+│   ├── grad_cam.png
+│   └── pneumobot_ai_chat_assistant.png
 └── training/
-    ├── fine_tune_log.csv
     ├── pneumoscan_final_training.ipynb
     ├── resume_training_normal_focus.ipynb
     ├── pneumoscan_gradcam_fixed.ipynb
