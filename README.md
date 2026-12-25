@@ -6,6 +6,8 @@ It combines a DenseNet121 transfer-learning model with a Streamlit web app, Grad
 
 > **Important:** PneumoScan is an educational prototype, not a medical device. Its predictions are not diagnoses and must not be used for clinical decisions. A qualified healthcare professional must interpret medical images and confirm any suspected condition.
 
+> **Known issues:** the model does not generalise well to images from outside its training sources, and it gives confident answers on blank or noise images. See [External and Sanity Checks](#external-and-sanity-checks) and [Limitations](#limitations).
+
 **Live demo:** [pneumoscan-thelungdiseasedetectionapp.streamlit.app](https://pneumoscan-thelungdiseasedetectionapp.streamlit.app/)
 
 ## Contents
@@ -17,11 +19,13 @@ It combines a DenseNet121 transfer-learning model with a Streamlit web app, Grad
 - [Model and Training](#model-and-training)
 - [Training Notebooks](#training-notebooks)
 - [Validation Results](#validation-results)
+- [External and Sanity Checks](#external-and-sanity-checks)
 - [How the App Works](#how-the-app-works)
 - [Project Structure](#project-structure)
 - [Setup and Run Locally](#setup-and-run-locally)
 - [Deploy on Streamlit Community Cloud](#deploy-on-streamlit-community-cloud)
 - [Limitations](#limitations)
+- [Next Steps](#next-steps)
 - [License](#license)
 - [Acknowledgements](#acknowledgements)
 - [Contributors](#contributors)
@@ -159,6 +163,29 @@ Read these figures with care:
 - Each class comes largely from different source datasets, so the model may partly learn dataset-specific traits such as scanner style, borders or markers instead of disease.
 - The notebook's validation pipeline appears to use the configured image generator, so the figures are not an independent test result.
 
+## External and Sanity Checks
+
+These checks are small and informal. They show weaknesses of the model and are not a proper evaluation. They call the model directly, so they bypass the app's upload validation.
+
+### Outside tuberculosis sample
+
+I tried the model on a small sample of images from a separate public tuberculosis dataset that was not used in training. It labelled most of them as Mass (possible lung cancer) instead of tuberculosis. I have not confirmed why. One possible reason is that the model learned traits of the data sources instead of the disease.
+
+### Blank and noise inputs
+
+I fed the model images with no content. Every time it gave a confident answer, and the answer was tuberculosis:
+
+| Input | Mass | Normal | Pneumonia | Tuberculosis |
+|---|---:|---:|---:|---:|
+| Black | 0.001 | 0.121 | 0.270 | 0.608 |
+| Gray | 0.072 | 0.030 | 0.054 | 0.843 |
+| White | 0.063 | 0.037 | 0.027 | 0.873 |
+| Random noise | 0.001 | 0.000 | 0.000 | 0.999 |
+
+None of these falls below the 60% threshold, so the "Result uncertain" warning would not flag them. Random noise was a single random draw, so its exact numbers can change between runs.
+
+The two findings are separate: blank inputs lean towards tuberculosis, while real images from an outside tuberculosis dataset were mostly labelled Mass.
+
 ## How the App Works
 
 1. The user uploads a JPG, JPEG or PNG chest X-ray.
@@ -275,9 +302,20 @@ Open the local URL shown in the terminal.
 - Combining datasets can introduce differences in image quality, equipment and patient populations, and the model may learn dataset source instead of disease.
 - The mass class is not equivalent to pathology-confirmed lung cancer.
 - The reported 80% accuracy comes from a validation split and is not an independent evaluation.
+- The model gives confident predictions on inputs with no content (blank and noise images), and the 60% uncertainty warning does not catch them. See [External and Sanity Checks](#external-and-sanity-checks).
+- On a small sample from an outside tuberculosis dataset, the model mostly predicted Mass, so predictions on images from outside the training sources can be wrong.
+- The pneumonia source dataset (Paul Mooney) is described as chest X-rays of children aged one to five, so the model may have learned age-related appearance instead of disease. This is untested.
 - Upload validation uses heuristic filters. They reject obvious non-X-rays but cannot prove that an image is a chest X-ray. A grayscale image without a face, such as a scanned page, can still pass.
 - Grad-CAM shows model-relevant regions, not confirmed disease.
 - PneumoBot's answers may be incomplete or wrong and do not replace professional medical advice. Free-tier Gemini API usage may be rate-limited or unavailable at busy times.
+
+## Next Steps
+
+- Test on more outside datasets and report results per data source.
+- Split training and validation by data source instead of at random.
+- Check for duplicate images across the merged source datasets.
+- Look at calibration and add an "unknown" option for inputs the model has not seen.
+- Check whether the tuberculosis class relies on low-level texture or contrast.
 
 ## License
 
